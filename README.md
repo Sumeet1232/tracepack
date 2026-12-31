@@ -34,3 +34,19 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## Project Description & Purpose
+
+TracePack is a local-first debugging tool that converts a long, noisy stack trace into a smaller, relevant prompt for an AI assistant.
+
+It:
+1) Redacts secrets and connection strings from logs.
+2) Removes framework/runtime noise from stack traces.
+3) Matches stack frames to source files from an uploaded project folder.
+4) Extracts only relevant line slices around each error.
+5) Supports monorepo and workspace paths.
+6) Generates XML or Markdown prompts for Claude, ChatGPT, or similar tools.
+7) Estimates token usage and warns about large source files.
+8) Processes everything in the browser, keeping source code and logs local.
+
+Its purpose is to reduce token usage and improve AI debugging accuracy by sending only the code and trace context that are actually relevant.
