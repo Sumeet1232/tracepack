@@ -48,6 +48,7 @@ const IGNORED_DIRS = new Set([
   ".idea",
   "coverage",
   "__pycache__",
+  ".turbo",
 ]);
 
 const IGNORED_FILES = new Set([
@@ -96,7 +97,7 @@ export function isFileAllowed(
   return { allowed: true };
 }
 
-// 2. STRICT LOG SECRET REDACTOR (Zero False Positives)
+// 2. STRICT LOG SECRET REDACTOR
 export function redactLogSecrets(rawLog: string): {
   text: string;
   redactedCount: number;
@@ -104,24 +105,21 @@ export function redactLogSecrets(rawLog: string): {
   let redactedCount = 0;
 
   const secretPatterns: Array<{ regex: RegExp; replacement: string }> = [
-    // MongoDB / Postgres / SQL connection strings with credentials
     {
       regex: /(mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|mssql):\/\/[^\s"'`]+/gi,
       replacement: "$1://[REDACTED_CONNECTION_STRING]",
     },
-    // Bearer & Basic Auth headers
     {
       regex: /(Authorization:\s*(?:Bearer|Basic)\s+)[A-Za-z0-9\-._~+/]+=*/gi,
       replacement: "$1[REDACTED_TOKEN]",
     },
-    // Known API key prefixes (sk-..., ghp_..., AIza...)
     {
       regex: /\b(sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{35})\b/g,
       replacement: "[REDACTED_API_KEY]",
     },
-    // Explicit key=value or "key": "value" assignments
     {
-      regex: /(\b(?:password|passwd|secret|api_?key|access_?token|connection_?string)["']?\s*[:=]\s*["']?)([^\s"',;}{]{6,})/gi,
+      regex:
+        /(\b(?:password|passwd|secret|api_?key|access_?token|connection_?string)["']?\s*[:=]\s*["']?)([^\s"',;}{]{6,})/gi,
       replacement: "$1[REDACTED]",
     },
   ];
@@ -137,8 +135,8 @@ export function redactLogSecrets(rawLog: string): {
   return { text: cleaned, redactedCount };
 }
 
-// 3. SMART STACK-TRACE SQUASHER & PATH NORMALIZER
-const FRAMEWORK_FRAME_PATTERNS = [
+// 3. MONOREPO-AWARE STACK-TRACE SQUASHER & PATH RESOLVER
+const FALLBACK_FRAMEWORK_PATTERNS = [
   /node_modules\//i,
   /node:internal\//i,
   /\(internal\//i,
@@ -148,25 +146,88 @@ const FRAMEWORK_FRAME_PATTERNS = [
   /--- End of stack trace from previous location ---/i,
 ];
 
-export function normalizeCompiledPath(rawPath: string, knownProjectFiles: string[] = []): string {
-  let p = rawPath
+function cleanRawFramePath(rawPath: string): string {
+  return rawPath
     .replace(/\\/g, "/")
     .replace(/^webpack-internal:\/\/\/(\([^)]+\)\/)?/, "")
     .replace(/^file:\/\//, "")
     .replace(/^\.\//, "");
+}
 
-  // If we have loaded project files, match longest suffix directly (handles C:\build\RepoName\Program.cs!)
-  if (knownProjectFiles.length > 0) {
-    const lowerP = p.toLowerCase();
-    const matchedProjectFile = knownProjectFiles.find(
-      (projFile) =>
-        lowerP === projFile.toLowerCase() ||
-        lowerP.endsWith("/" + projFile.toLowerCase())
-    );
-    if (matchedProjectFile) {
-      return matchedProjectFile;
+// Finds the matching file in knownProjectFiles (supports monorepo root OR single app subfolder)
+export function matchProjectFile(
+  rawPath: string,
+  knownProjectFiles: string[]
+): string | null {
+  if (knownProjectFiles.length === 0) return null;
+
+  const cleaned = cleanRawFramePath(rawPath)
+    .replace(/^\.next\/server\/(app|pages)\//, "src/$1/")
+    .replace(/^dist\//, "src/")
+    .replace(/[?#].*$/, "")
+    .toLowerCase();
+
+  const normalizedProjectFiles = knownProjectFiles.map((projectFile) => ({
+    original: projectFile,
+    normalized: projectFile.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase(),
+  }));
+
+  const candidates = [cleaned];
+
+  // Next.js can execute TypeScript paths from generated JavaScript. Try the common
+  // source extensions before falling back to the reported path.
+  const compiledMatch = cleaned.match(/^(.*)\.(?:js|jsx|mjs|cjs)$/);
+  if (compiledMatch) {
+    candidates.push(`${compiledMatch[1]}.ts`, `${compiledMatch[1]}.tsx`);
+  }
+
+  let bestMatch: { original: string; sharedSegments: number } | null = null;
+
+  for (const candidate of candidates) {
+    for (const projectFile of normalizedProjectFiles) {
+      const candidateSegments = candidate.split("/").filter(Boolean);
+      const projectSegments = projectFile.normalized.split("/").filter(Boolean);
+
+      let sharedSegments = 0;
+      const maxShared = Math.min(candidateSegments.length, projectSegments.length);
+
+      for (let index = 1; index <= maxShared; index++) {
+        if (
+          candidateSegments[candidateSegments.length - index] !==
+          projectSegments[projectSegments.length - index]
+        ) {
+          break;
+        }
+        sharedSegments = index;
+      }
+
+      if (
+        sharedSegments > 0 &&
+        (candidate === projectFile.normalized ||
+          candidate.endsWith("/" + projectFile.normalized) ||
+          projectFile.normalized.endsWith("/" + candidate))
+      ) {
+        if (!bestMatch || sharedSegments > bestMatch.sharedSegments) {
+          bestMatch = {
+            original: projectFile.original,
+            sharedSegments,
+          };
+        }
+      }
     }
   }
+
+  return bestMatch?.original ?? null;
+}
+
+export function normalizeCompiledPath(
+  rawPath: string,
+  knownProjectFiles: string[] = []
+): string {
+  const matched = matchProjectFile(rawPath, knownProjectFiles);
+  if (matched) return matched;
+
+  let p = cleanRawFramePath(rawPath);
 
   const srcIndex = p.indexOf("/src/");
   if (srcIndex !== -1) return p.slice(srcIndex + 1);
@@ -174,14 +235,25 @@ export function normalizeCompiledPath(rawPath: string, knownProjectFiles: string
   const appIndex = p.indexOf("/app/");
   if (appIndex !== -1) return p.slice(appIndex + 1);
 
-  // Strip CI build prefixes like C:/build/ProjectName/ or /workspace/ProjectName/
   p = p.replace(/^[a-zA-Z]:\/(?:build|builds|workspace|src|app)\/[^/]+\//i, "");
   p = p.replace(/^\/(?:build|builds|workspace|app)\/[^/]+\//i, "");
-
   p = p.replace(/^\.next\/server\/(app|pages)\//, "src/$1/");
   p = p.replace(/^dist\//, "src/");
 
   return p;
+}
+
+function extractFrameLocation(line: string): { rawPath: string; lineNum: number } | null {
+  const jsMatch = line.match(/\(?([^\s():]+\.[a-zA-Z0-9]+):(\d+)(?::\d+)?\)?/);
+  const dotnetMatch = line.match(/\sin\s+(.+\.[a-zA-Z0-9]+):line\s+(\d+)/i);
+
+  const match = dotnetMatch || jsMatch;
+  if (!match) return null;
+
+  const lineNum = parseInt(match[2], 10);
+  if (isNaN(lineNum)) return null;
+
+  return { rawPath: match[1], lineNum };
 }
 
 export function processStackTrace(
@@ -191,22 +263,26 @@ export function processStackTrace(
   const { text: safeTrace, redactedCount } = redactLogSecrets(rawTrace);
   const lines = safeTrace.split(/\r?\n/);
 
+  const hasProjectContext = knownProjectFiles.length > 0;
   const outputLines: string[] = [];
   const locations: TraceLocation[] = [];
-  let consecutiveFrameworkFrames = 0;
+  let consecutiveSquashedFrames = 0;
   let totalSquashed = 0;
 
   const flushSquashed = () => {
-    if (consecutiveFrameworkFrames > 0) {
-      outputLines.push(`    ... ${consecutiveFrameworkFrames} framework/runtime frames squashed`);
-      totalSquashed += consecutiveFrameworkFrames;
-      consecutiveFrameworkFrames = 0;
+    if (consecutiveSquashedFrames > 0) {
+      outputLines.push(
+        `    ... ${consecutiveSquashedFrames} external/framework frames squashed`
+      );
+      totalSquashed += consecutiveSquashedFrames;
+      consecutiveSquashedFrames = 0;
     }
   };
 
   for (const line of lines) {
     const trimmed = line.trim();
 
+    // Always preserve .NET InnerException boundaries & exception headers
     if (
       trimmed.startsWith("--->") ||
       /^(Unhandled exception|Exception|Error|TypeError|ReferenceError|System\.[A-Za-z0-9_.]+Exception):/i.test(
@@ -219,31 +295,37 @@ export function processStackTrace(
     }
 
     const isStackFrame = /^\s*at\s+/.test(line);
-    const isFramework =
-      isStackFrame && FRAMEWORK_FRAME_PATTERNS.some((pattern) => pattern.test(line));
+    const frameLoc = isStackFrame ? extractFrameLocation(line) : null;
 
-    if (isFramework) {
-      consecutiveFrameworkFrames++;
+    let shouldSquash = false;
+
+    if (isStackFrame) {
+      if (hasProjectContext) {
+        // Folder-aware mode: if it resolves to a file in the dropped folder, keep it; otherwise squash
+        const matchedFile = frameLoc
+          ? matchProjectFile(frameLoc.rawPath, knownProjectFiles)
+          : null;
+        shouldSquash = matchedFile === null;
+      } else {
+        // Fallback regex mode when no folder is uploaded yet
+        shouldSquash = FALLBACK_FRAMEWORK_PATTERNS.some((pattern) => pattern.test(line));
+      }
+    }
+
+    if (shouldSquash) {
+      consecutiveSquashedFrames++;
       continue;
     }
 
     flushSquashed();
     outputLines.push(line);
 
-    const jsMatch = line.match(/\(?([^\s():]+\.[a-zA-Z0-9]+):(\d+)(?::\d+)?\)?/);
-    const dotnetMatch = line.match(/\sin\s+(.+\.[a-zA-Z0-9]+):line\s+(\d+)/i);
-
-    const match = dotnetMatch || jsMatch;
-    if (match) {
-      const rawPath = match[1];
-      const lineNum = parseInt(match[2], 10);
-      if (!isNaN(lineNum)) {
-        locations.push({
-          rawPath,
-          normalizedPath: normalizeCompiledPath(rawPath, knownProjectFiles),
-          line: lineNum,
-        });
-      }
+    if (frameLoc) {
+      locations.push({
+        rawPath: frameLoc.rawPath,
+        normalizedPath: normalizeCompiledPath(frameLoc.rawPath, knownProjectFiles),
+        line: frameLoc.lineNum,
+      });
     }
   }
 
@@ -308,7 +390,7 @@ export function sliceFileContent(
   const chunks = ranges.map((range) => {
     const slice = lines
       .slice(range.start - 1, range.end)
-      .map((l, idx) => `${range.start + idx} | ${l}`)
+      .map((line, index) => `${range.start + index} | ${line}`)
       .join("\n");
     return `// --- Lines ${range.start}–${range.end} of ${lines.length} ---\n${slice}`;
   });
@@ -352,16 +434,21 @@ export function buildPackedPrompt(params: {
   }
 
   if (files.length > 0) {
-    const fileBlocks = files.map((f) => {
+    const fileBlocks = files.map((file) => {
       if (format === "xml") {
-        const rangeAttr = f.isFullFile
+        const rangeAttribute = file.isFullFile
           ? `scope="full"`
-          : `lines="${f.lineRanges?.map((r) => `${r.start}-${r.end}`).join(",")}"`;
-        return `<file path="${f.path}" ${rangeAttr}>\n${f.content}\n</file>`;
-      } else {
-        const ext = f.path.split(".").pop() || "";
-        return `#### \`${f.path}\`\n\`\`\`${ext}\n${f.content}\n\`\`\``;
+          : `lines="${file.lineRanges?.map((range) => `${range.start}-${range.end}`).join(",")}"`;
+        const safePath = file.path
+          .replace(/&/g, "&amp;")
+          .replace(/"/g, "&quot;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+        return `<file path="${safePath}" ${rangeAttribute}>\n${file.content}\n</file>`;
       }
+
+      const extension = file.path.split(".").pop()?.toLowerCase() || "text";
+      return `#### \`${file.path}\`\n\n\`\`\`${extension}\n${file.content}\n\`\`\``;
     });
 
     sections.push(
