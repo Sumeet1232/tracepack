@@ -50,3 +50,5 @@ It:
 8) Processes everything in the browser, keeping source code and logs local.
 
 Its purpose is to reduce token usage and improve AI debugging accuracy by sending only the code and trace context that are actually relevant.
+
+TracePack recognizes JavaScript and .NET stack frames, Python tracebacks, and Go panic stacks. Python chained exceptions and Go goroutine boundaries are preserved; matching Python and Go framework frames are squashed together with their associated source or location lines.

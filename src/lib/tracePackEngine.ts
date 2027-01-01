@@ -305,23 +305,102 @@ function extractFrameLocation(line: string): { rawPath: string; lineNum: number 
   return { rawPath: match[1], lineNum };
 }
 
+interface TraceEntry {
+  lines: string[];
+  isFrame: boolean;
+  location: { rawPath: string; lineNum: number } | null;
+  fallbackFramework: boolean;
+  boundary: boolean;
+}
+
+function parseTraceEntries(lines: string[]): TraceEntry[] {
+  const entries: TraceEntry[] = [];
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const pythonMatch = line.match(/^(\s*)File "([^"]+)", line (\d+)(?:,.*)?\s*$/);
+    const goMatch = lines[index + 1]?.match(/^\s+(.+?\.go):(\d+)(?:\s+.*)?$/);
+
+    if (pythonMatch) {
+      const frameLines = [line];
+      const nextLine = lines[index + 1];
+      if (nextLine?.trim() && (nextLine.match(/^\s*/)?.[0].length ?? 0) > pythonMatch[1].length) {
+        frameLines.push(nextLine);
+        index++;
+        while (lines[index + 1] && /^\s*[~^][~^\s]*$/.test(lines[index + 1])) {
+          frameLines.push(lines[++index]);
+        }
+      }
+      const path = pythonMatch[2].replace(/\\/g, "/");
+      entries.push({
+        lines: frameLines,
+        isFrame: true,
+        location: { rawPath: pythonMatch[2], lineNum: Number(pythonMatch[3]) },
+        fallbackFramework: /(?:^|\/)(?:site-packages|dist-packages)\//i.test(path) ||
+          /(?:^|\/)usr\/lib\/python[^/]*\//i.test(path) || /^<frozen importlib(?:\.[^>]*)?>$/i.test(path),
+        boundary: false,
+      });
+    } else if (goMatch && (/^\S.*\(.*\)(?:\s.*)?$/.test(line) || /^created by\s+/.test(line))) {
+      const path = goMatch[1].replace(/\\/g, "/");
+      entries.push({
+        lines: [line, lines[++index]],
+        isFrame: true,
+        location: { rawPath: goMatch[1], lineNum: Number(goMatch[2]) },
+        fallbackFramework: /^(?:runtime|net\/http|testing)\//.test(path) ||
+          /(?:^|\/)go\/src\/(?:runtime|net\/http|testing)\//.test(path),
+        boundary: false,
+      });
+    } else if (/^\s*at\s+/.test(line)) {
+      entries.push({
+        lines: [line],
+        isFrame: true,
+        location: extractFrameLocation(line),
+        fallbackFramework: FALLBACK_FRAMEWORK_PATTERNS.some((pattern) => pattern.test(line)),
+        boundary: false,
+      });
+    } else {
+      const trimmed = line.trim();
+      entries.push({
+        lines: [line],
+        isFrame: false,
+        location: null,
+        fallbackFramework: false,
+        boundary: trimmed.startsWith("--->") || /^Caused by:/.test(trimmed) ||
+          /^Traceback \(most recent call last\):$/.test(trimmed) ||
+          /^(?:During handling of the above exception|The above exception was the direct cause)/.test(trimmed) ||
+          /^goroutine \d+ \[.*\]:$/.test(trimmed) || /^panic:/.test(trimmed),
+      });
+    }
+  }
+  return entries;
+}
+
 export function processStackTrace(
   rawTrace: string,
   knownProjectFiles: string[] = []
 ): ProcessedTrace {
   const { text: safeTrace, redactedCount } = redactLogSecrets(rawTrace);
-  const lines = safeTrace.split(/\r?\n/);
+  const entries = parseTraceEntries(safeTrace.split(/\r?\n/));
 
   const hasProjectContext = knownProjectFiles.length > 0;
-  const frameLocations = lines
-    .filter((line) => /^\s*at\s+/.test(line))
-    .map(extractFrameLocation);
-  const resolvedFrames = hasProjectContext
-    ? resolveTraceFramesWithContext(frameLocations.map((location) => location?.rawPath), knownProjectFiles)
-    : [];
+  const resolvedFrames = new Map<TraceEntry, string | null>();
+  let contextFrames: TraceEntry[] = [];
+  const resolveContext = () => {
+    if (hasProjectContext) {
+      const matches = resolveTraceFramesWithContext(
+        contextFrames.map((entry) => entry.location?.rawPath), knownProjectFiles
+      );
+      contextFrames.forEach((entry, index) => resolvedFrames.set(entry, matches[index]));
+    }
+    contextFrames = [];
+  };
+  for (const entry of entries) {
+    if (entry.boundary) resolveContext();
+    if (entry.isFrame) contextFrames.push(entry);
+  }
+  resolveContext();
   const outputLines: string[] = [];
   const locations: TraceLocation[] = [];
-  let frameIndex = 0;
   let consecutiveSquashedFrames = 0;
   let totalSquashed = 0;
 
@@ -335,36 +414,11 @@ export function processStackTrace(
     }
   };
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    // Always preserve .NET InnerException boundaries & exception headers
-    if (
-      trimmed.startsWith("--->") ||
-      /^(Unhandled exception|Exception|Error|TypeError|ReferenceError|System\.[A-Za-z0-9_.]+Exception):/i.test(
-        trimmed
-      )
-    ) {
-      flushSquashed();
-      outputLines.push(line);
-      continue;
-    }
-
-    const isStackFrame = /^\s*at\s+/.test(line);
-    const frameLoc = isStackFrame ? frameLocations[frameIndex] : null;
-    const matchedFile = isStackFrame ? resolvedFrames[frameIndex++] : null;
-
-    let shouldSquash = false;
-
-    if (isStackFrame) {
-      if (hasProjectContext) {
-        // Folder-aware mode: if it resolves to a file in the dropped folder, keep it; otherwise squash
-        shouldSquash = !matchedFile;
-      } else {
-        // Fallback regex mode when no folder is uploaded yet
-        shouldSquash = FALLBACK_FRAMEWORK_PATTERNS.some((pattern) => pattern.test(line));
-      }
-    }
+  for (const entry of entries) {
+    const frameLoc = entry.location;
+    const matchedFile = resolvedFrames.get(entry);
+    const shouldSquash = entry.isFrame &&
+      (hasProjectContext ? !matchedFile : entry.fallbackFramework);
 
     if (shouldSquash) {
       consecutiveSquashedFrames++;
@@ -372,7 +426,7 @@ export function processStackTrace(
     }
 
     flushSquashed();
-    outputLines.push(line);
+    outputLines.push(...entry.lines);
 
     if (frameLoc) {
       locations.push({
