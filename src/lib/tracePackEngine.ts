@@ -159,8 +159,13 @@ export function matchProjectFile(
   rawPath: string,
   knownProjectFiles: string[]
 ): string | null {
-  if (knownProjectFiles.length === 0) return null;
+  return findLongestSuffixCandidates(rawPath, knownProjectFiles)[0] ?? null;
+}
 
+export function findLongestSuffixCandidates(
+  rawPath: string,
+  knownProjectFiles: string[]
+): string[] {
   const cleaned = cleanRawFramePath(rawPath)
     .replace(/^\.next\/server\/(app|pages)\//, "src/$1/")
     .replace(/^dist\//, "src/")
@@ -181,7 +186,8 @@ export function matchProjectFile(
     candidates.push(`${compiledMatch[1]}.ts`, `${compiledMatch[1]}.tsx`);
   }
 
-  let bestMatch: { original: string; sharedSegments: number } | null = null;
+  let bestScore = 0;
+  let bestMatches: string[] = [];
 
   for (const candidate of candidates) {
     for (const projectFile of normalizedProjectFiles) {
@@ -207,17 +213,60 @@ export function matchProjectFile(
           candidate.endsWith("/" + projectFile.normalized) ||
           projectFile.normalized.endsWith("/" + candidate))
       ) {
-        if (!bestMatch || sharedSegments > bestMatch.sharedSegments) {
-          bestMatch = {
-            original: projectFile.original,
-            sharedSegments,
-          };
+        if (sharedSegments > bestScore) {
+          bestScore = sharedSegments;
+          bestMatches = [projectFile.original];
+        } else if (sharedSegments === bestScore && !bestMatches.includes(projectFile.original)) {
+          bestMatches.push(projectFile.original);
         }
       }
     }
   }
 
-  return bestMatch?.original ?? null;
+  return bestMatches;
+}
+
+function sharedDirectoryDepth(pathA: string, pathB: string): number {
+  const dirsA = pathA.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase().split("/").slice(0, -1);
+  const dirsB = pathB.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase().split("/").slice(0, -1);
+  let depth = 0;
+  while (depth < dirsA.length && depth < dirsB.length && dirsA[depth] === dirsB[depth]) {
+    depth++;
+  }
+  return depth;
+}
+
+export function resolveTraceFramesWithContext(
+  frameRawPaths: (string | null | undefined)[],
+  workspacePaths: string[]
+): (string | null)[] {
+  const candidatesPerFrame = frameRawPaths.map((rawPath) =>
+    rawPath ? findLongestSuffixCandidates(rawPath, workspacePaths) : []
+  );
+  const anchors = candidatesPerFrame.map((candidates) =>
+    candidates.length === 1 ? candidates[0] : null
+  );
+
+  return candidatesPerFrame.map((candidates, frameIndex) => {
+    if (candidates.length <= 1) return candidates[0] ?? null;
+
+    let bestCandidate = candidates[0];
+    let highestScore = -1;
+    for (const candidate of candidates) {
+      let score = 0;
+      for (let offset = 1; offset <= 3; offset++) {
+        for (const neighborIndex of [frameIndex - offset, frameIndex + offset]) {
+          const anchor = anchors[neighborIndex];
+          if (anchor) score += sharedDirectoryDepth(candidate, anchor) / offset;
+        }
+      }
+      if (score > highestScore) {
+        highestScore = score;
+        bestCandidate = candidate;
+      }
+    }
+    return bestCandidate;
+  });
 }
 
 export function normalizeCompiledPath(
@@ -264,8 +313,15 @@ export function processStackTrace(
   const lines = safeTrace.split(/\r?\n/);
 
   const hasProjectContext = knownProjectFiles.length > 0;
+  const frameLocations = lines
+    .filter((line) => /^\s*at\s+/.test(line))
+    .map(extractFrameLocation);
+  const resolvedFrames = hasProjectContext
+    ? resolveTraceFramesWithContext(frameLocations.map((location) => location?.rawPath), knownProjectFiles)
+    : [];
   const outputLines: string[] = [];
   const locations: TraceLocation[] = [];
+  let frameIndex = 0;
   let consecutiveSquashedFrames = 0;
   let totalSquashed = 0;
 
@@ -295,17 +351,15 @@ export function processStackTrace(
     }
 
     const isStackFrame = /^\s*at\s+/.test(line);
-    const frameLoc = isStackFrame ? extractFrameLocation(line) : null;
+    const frameLoc = isStackFrame ? frameLocations[frameIndex] : null;
+    const matchedFile = isStackFrame ? resolvedFrames[frameIndex++] : null;
 
     let shouldSquash = false;
 
     if (isStackFrame) {
       if (hasProjectContext) {
         // Folder-aware mode: if it resolves to a file in the dropped folder, keep it; otherwise squash
-        const matchedFile = frameLoc
-          ? matchProjectFile(frameLoc.rawPath, knownProjectFiles)
-          : null;
-        shouldSquash = matchedFile === null;
+        shouldSquash = !matchedFile;
       } else {
         // Fallback regex mode when no folder is uploaded yet
         shouldSquash = FALLBACK_FRAMEWORK_PATTERNS.some((pattern) => pattern.test(line));
@@ -323,7 +377,7 @@ export function processStackTrace(
     if (frameLoc) {
       locations.push({
         rawPath: frameLoc.rawPath,
-        normalizedPath: normalizeCompiledPath(frameLoc.rawPath, knownProjectFiles),
+        normalizedPath: matchedFile ?? normalizeCompiledPath(frameLoc.rawPath, knownProjectFiles),
         line: frameLoc.lineNum,
       });
     }
