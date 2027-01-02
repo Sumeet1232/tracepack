@@ -52,3 +52,5 @@ It:
 Its purpose is to reduce token usage and improve AI debugging accuracy by sending only the code and trace context that are actually relevant.
 
 TracePack recognizes JavaScript and .NET stack frames, Python tracebacks, and Go panic stacks. Python chained exceptions and Go goroutine boundaries are preserved; matching Python and Go framework frames are squashed together with their associated source or location lines.
+
+Consecutive, exactly repeated frame cycles are shown once with a repetition count. Source locations are retained, and cycles do not cross exception, goroutine, or external-frame boundaries. There is no per-block frame cap.

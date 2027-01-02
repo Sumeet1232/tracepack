@@ -401,8 +401,62 @@ export function processStackTrace(
   resolveContext();
   const outputLines: string[] = [];
   const locations: TraceLocation[] = [];
+  let retainedFrames: TraceEntry[] = [];
   let consecutiveSquashedFrames = 0;
   let totalSquashed = 0;
+
+  const flushRetainedFrames = () => {
+    const keys = retainedFrames.map((entry) =>
+      JSON.stringify([entry.lines, resolvedFrames.get(entry) ?? null])
+    );
+    const lastIndexes = new Map<string, number>();
+    keys.forEach((key, index) => lastIndexes.set(key, index));
+
+    for (let start = 0; start < retainedFrames.length;) {
+      let cycleLength = 0;
+      let repetitions = 1;
+
+      if ((lastIndexes.get(keys[start]) ?? start) > start) {
+        const remaining = keys.length - start;
+        const matches = new Array<number>(remaining).fill(0);
+        let left = 0;
+        let right = 0;
+        for (let offset = 1; offset < remaining; offset++) {
+          if (offset <= right) {
+            matches[offset] = Math.min(right - offset + 1, matches[offset - left]);
+          }
+          while (offset + matches[offset] < remaining &&
+            keys[start + matches[offset]] === keys[start + offset + matches[offset]]) {
+            matches[offset]++;
+          }
+          if (offset + matches[offset] - 1 > right) {
+            left = offset;
+            right = offset + matches[offset] - 1;
+          }
+        }
+        for (let length = 1; length * 2 <= remaining; length++) {
+          if (matches[length] >= length) {
+            cycleLength = length;
+            while (repetitions * length < remaining && matches[repetitions * length] >= length) {
+              repetitions++;
+            }
+            break;
+          }
+        }
+      }
+
+      const framesToShow = cycleLength || 1;
+      for (let offset = 0; offset < framesToShow; offset++) {
+        outputLines.push(...retainedFrames[start + offset].lines);
+      }
+      if (cycleLength) {
+        totalSquashed += cycleLength * (repetitions - 1);
+        outputLines.push(`    ... previous ${cycleLength} frame${cycleLength === 1 ? "" : "s"} repeated ${repetitions - 1} more time${repetitions === 2 ? "" : "s"}`);
+      }
+      start += framesToShow * repetitions;
+    }
+    retainedFrames = [];
+  };
 
   const flushSquashed = () => {
     if (consecutiveSquashedFrames > 0) {
@@ -421,12 +475,18 @@ export function processStackTrace(
       (hasProjectContext ? !matchedFile : entry.fallbackFramework);
 
     if (shouldSquash) {
+      flushRetainedFrames();
       consecutiveSquashedFrames++;
       continue;
     }
 
     flushSquashed();
-    outputLines.push(...entry.lines);
+    if (entry.isFrame) {
+      retainedFrames.push(entry);
+    } else {
+      flushRetainedFrames();
+      outputLines.push(...entry.lines);
+    }
 
     if (frameLoc) {
       locations.push({
@@ -437,6 +497,7 @@ export function processStackTrace(
     }
   }
 
+  flushRetainedFrames();
   flushSquashed();
 
   return {

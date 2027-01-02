@@ -200,3 +200,80 @@ test("preserves .NET inner exception boundaries while squashing frames", () => {
   assert.match(result.cleanedTrace, /---> System\.InvalidOperationException: inner/);
   assert.equal(result.locations[0].normalizedPath, "src/Service.cs");
 });
+
+test("collapses deep direct Python recursion but retains all locations", () => {
+  const frame = '  File "/app/src/orders.py", line 42, in recurse\n    recurse()\n    ^^^^^^^^^';
+  const trace = ["Traceback (most recent call last):", ...Array(120).fill(frame), "RecursionError: maximum depth"].join("\n");
+  for (const projectFiles of [[], ["src/orders.py"]]) {
+    const result = processStackTrace(trace, projectFiles);
+    assert.equal(result.cleanedTrace.split(frame).length - 1, 1);
+    assert.match(result.cleanedTrace, /previous 1 frame repeated 119 more times/);
+    assert.match(result.cleanedTrace, /RecursionError: maximum depth/);
+    assert.equal(result.locations.length, 120);
+    assert.equal(result.squashedFramesCount, 119);
+  }
+});
+
+test("collapses indirect recursion and keeps the remaining crash frame", () => {
+  const frameA = '  File "src/a.py", line 10, in first\n    second()';
+  const frameB = '  File "src/b.py", line 20, in second\n    first()';
+  const crash = '  File "src/a.py", line 11, in first\n    fail()';
+  const result = processStackTrace([
+    "Traceback (most recent call last):",
+    frameA, frameB, frameA, frameB, frameA, frameB, crash,
+    "ValueError: failed",
+  ].join("\n"), ["src/a.py", "src/b.py"]);
+  assert.match(result.cleanedTrace, /previous 2 frames repeated 2 more times/);
+  assert.equal(result.cleanedTrace.split(frameA).length - 1, 1);
+  assert.equal(result.cleanedTrace.split(frameB).length - 1, 1);
+  assert.match(result.cleanedTrace, /line 11, in first/);
+  assert.deepEqual(result.locations.map(({ line }) => line), [10, 20, 10, 20, 10, 20, 11]);
+  assert.equal(result.squashedFramesCount, 4);
+});
+
+test("does not collapse across exception or external frame boundaries", () => {
+  const frame = '  File "src/a.py", line 10, in first\n    first()';
+  const result = processStackTrace([
+    "Traceback (most recent call last):", frame,
+    '  File "/venv/site-packages/pkg/lib.py", line 1, in call', "    call()",
+    frame, "ValueError: first",
+    "The above exception was the direct cause of the following exception:",
+    "Traceback (most recent call last):", frame, "RuntimeError: second",
+  ].join("\n"), ["src/a.py"]);
+  assert.doesNotMatch(result.cleanedTrace, /previous \d+ frames? repeated/);
+  assert.equal(result.cleanedTrace.split(frame).length - 1, 3);
+  assert.equal(result.squashedFramesCount, 1);
+});
+
+test("does not collapse frames with different function names or source lines", () => {
+  const result = processStackTrace([
+    '  File "src/a.py", line 10, in first', "    first()",
+    '  File "src/a.py", line 10, in second', "    first()",
+    '  File "src/a.py", line 10, in first', "    second()",
+  ].join("\n"), ["src/a.py"]);
+  assert.doesNotMatch(result.cleanedTrace, /previous \d+ frames? repeated/);
+  assert.equal(result.locations.length, 3);
+});
+
+test("collapses Go cycles without crossing goroutine boundaries", () => {
+  const frame = "main.recurse()\n\tcmd/app/main.go:4 +0x1";
+  const result = processStackTrace([
+    "goroutine 1 [running]:", frame, frame,
+    "goroutine 2 [running]:", frame, frame,
+  ].join("\n"), ["cmd/app/main.go"]);
+  assert.equal((result.cleanedTrace.match(/previous 1 frame repeated 1 more time/g) ?? []).length, 2);
+  assert.equal(result.locations.length, 4);
+  assert.equal(result.squashedFramesCount, 2);
+});
+
+test("counts both external frames and collapsed recursive frames", () => {
+  const frame = '  File "src/a.py", line 10, in recurse\n    recurse()';
+  const result = processStackTrace([
+    "Traceback (most recent call last):", frame, frame, frame,
+    '  File "/venv/site-packages/pkg/lib.py", line 1, in call', "    call()",
+    "ValueError: failed",
+  ].join("\n"), ["src/a.py"]);
+  assert.equal(result.squashedFramesCount, 3);
+  assert.match(result.cleanedTrace, /1 external\/framework frames squashed/);
+  assert.match(result.cleanedTrace, /previous 1 frame repeated 2 more times/);
+});
